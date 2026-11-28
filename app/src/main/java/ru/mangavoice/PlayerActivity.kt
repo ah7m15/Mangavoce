@@ -31,6 +31,7 @@ class PlayerActivity : Activity() {
     private lateinit var speedButton: Button
     private lateinit var voice: TextToSpeech
     private var bank: VoiceBank? = null
+    private lateinit var voiceButtons: List<Button>
     private var producer: Thread? = null
     private var player: Thread? = null
 
@@ -59,7 +60,8 @@ class PlayerActivity : Activity() {
             setTextColor(Color.WHITE)
             textSize = 18f
             gravity = Gravity.CENTER
-            setPadding(24, 16, 24, 16)
+            setPadding(32, 24, 32, 24)
+            background = Ui.shape(this, Ui.SURFACE)
             text = "Подготовка… При первом запуске скачиваются языковые модели."
         }
         pauseButton = button("Пауза") { setPaused(!paused) }
@@ -74,15 +76,19 @@ class PlayerActivity : Activity() {
         val settings = button("Голоса") {
             bank?.let { setPaused(true); it.showSettings() }
         }
-        val voiceButtons = listOf("М1", "М2", "Ж1", "Ж2").mapIndexed { slot, name ->
+        voiceButtons = listOf("М1", "М2", "Ж1", "Ж2").mapIndexed { slot, name ->
             button(name) { forcedVoice = slot; restartLine() }
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Ui.BACKGROUND)
             addView(scene, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(subtitle)
+            addView(subtitle, LinearLayout.LayoutParams(-1, -2).apply {
+                val edge = Ui.dp(this@PlayerActivity, 8)
+                setMargins(edge, edge, edge, edge / 2)
+            })
+            highlight(-1)
             addView(row(voiceButtons))
             addView(row(listOf(pauseButton, speedButton, next, settings)))
         })
@@ -110,12 +116,26 @@ class PlayerActivity : Activity() {
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
-        isAllCaps = false
+        Ui.style(this, Ui.SURFACE)
         setOnClickListener { action() }
     }
 
     private fun row(buttons: List<Button>) = LinearLayout(this).apply {
-        buttons.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+        val edge = Ui.dp(context, 4)
+        setPadding(edge, 0, edge, 0)
+        buttons.forEach {
+            addView(it, LinearLayout.LayoutParams(0, Ui.dp(context, 48), 1f).apply {
+                setMargins(edge, edge, edge, edge)
+            })
+        }
+    }
+
+    /** Синие кнопки — мужские голоса, розовые — женские; звучащий выделен рамкой. */
+    private fun highlight(active: Int) {
+        voiceButtons.forEachIndexed { slot, button ->
+            Ui.style(button, if (slot < 2) Ui.BLUE else Ui.PINK)
+            button.alpha = if (active < 0 || slot == active) 1f else 0.45f
+        }
     }
 
     private fun speedLabel() = "x" + speed.toString().removeSuffix(".0")
@@ -232,6 +252,7 @@ class PlayerActivity : Activity() {
                     val slot = if (forcedVoice >= 0) forcedVoice else voices.choose(line.gender, number)
                     scene.focus(line.box)
                     subtitle.text = "[${voices.names[slot]}] ${line.text}"
+                    highlight(slot)
                     voices.apply(slot)
                     voice.setSpeechRate(speed)
                     currentId = "line${++utterance}"

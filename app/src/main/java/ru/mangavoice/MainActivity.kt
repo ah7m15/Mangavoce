@@ -3,6 +3,13 @@ package ru.mangavoice
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
+import android.view.Gravity
+import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,26 +24,62 @@ import org.json.JSONArray
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var address: EditText
-    private lateinit var language: Spinner
+    private var language = RUSSIAN
+    private lateinit var hint: View
     private lateinit var create: Button
     private val handler = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        val gap = Ui.dp(this, 8)
         address = EditText(this).apply {
-            hint = "Ссылка на главу манги"
+            this.hint = "Ссылка на главу манги"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine()
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Ui.MUTED)
+            background = Ui.shape(this, Ui.SURFACE)
+            setPadding(gap * 2, gap, gap * 2, gap)
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setOnEditorActionListener { _, _, _ -> openPage(); true }
         }
-        val open = Button(this).apply { text = "Открыть"; setOnClickListener { openPage() } }
-        language = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
-                listOf("Русский", "Английский", "Японский")
-            )
+        val open = Button(this).apply {
+            text = "Открыть"
+            Ui.style(this, Ui.ACCENT)
+            setOnClickListener { openPage() }
         }
-        create = Button(this).apply { text = "Смотреть с озвучкой"; setOnClickListener { collect() } }
+        val title = TextView(this).apply {
+            text = SpannableString("MangaVoice").apply {
+                setSpan(ForegroundColorSpan(Ui.ACCENT), 5, length, 0)
+            }
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL
+            setCompoundDrawablesWithIntrinsicBounds(R.mipmap.ic_launcher, 0, 0, 0)
+            compoundDrawablePadding = gap
+        }
+
+        val chips = listOf("Русский", "Английский", "Японский").map { name ->
+            Button(this).apply { text = name }
+        }
+        val prefs = getSharedPreferences("main", MODE_PRIVATE)
+        fun select(index: Int) {
+            language = index
+            prefs.edit().putInt("language", index).apply()
+            chips.forEachIndexed { i, chip -> Ui.style(chip, if (i == index) Ui.ACCENT else Ui.SURFACE) }
+        }
+        chips.forEachIndexed { i, chip -> chip.setOnClickListener { select(i) } }
+        select(prefs.getInt("language", RUSSIAN).coerceIn(chips.indices))
+
+        create = Button(this).apply {
+            text = "▶  Смотреть с озвучкой"
+            textSize = 17f
+            Ui.style(this, Ui.ACCENT, Ui.ORANGE)
+            setOnClickListener { collect() }
+        }
         web = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -44,16 +87,41 @@ class MainActivity : Activity() {
                 override fun onPageFinished(view: WebView, url: String) { address.setText(url) }
             }
         }
-        setContentView(LinearLayout(this).apply {
+        // Подсказка, пока страница не открыта
+        hint = TextView(this).apply {
+            text = "1. Вставьте ссылку на главу\n\n2. Выберите язык манги\n\n3. Нажмите «Смотреть с озвучкой»"
+            textSize = 17f
+            setTextColor(Ui.MUTED)
+            gravity = Gravity.CENTER
+            background = Ui.shape(this, Ui.SURFACE)
+            setPadding(gap * 3, gap * 3, gap * 3, gap * 3)
+        }
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
+            setPadding(gap, gap, gap, gap)
+            addView(title)
             addView(LinearLayout(context).apply {
-                addView(address, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(open)
+                setPadding(0, gap, 0, gap)
+                addView(address, LinearLayout.LayoutParams(0, -1, 1f))
+                addView(open, LinearLayout.LayoutParams(-2, Ui.dp(context, 48)).apply { leftMargin = gap })
             })
-            addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(language)
-            addView(create)
+            addView(FrameLayout(context).apply {
+                addView(web)
+                addView(hint)
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(LinearLayout(context).apply {
+                setPadding(0, gap, 0, gap)
+                chips.forEach {
+                    addView(it, LinearLayout.LayoutParams(0, Ui.dp(context, 44), 1f).apply {
+                        setMargins(gap / 4, 0, gap / 4, 0)
+                    })
+                }
+            })
+            addView(create, LinearLayout.LayoutParams(-1, Ui.dp(context, 56)))
+        }
+        setContentView(FrameLayout(this).apply {
+            fitsSystemWindows = true
+            addView(content)
         })
         // Ссылка, переданная через «Поделиться»
         intent.getStringExtra(Intent.EXTRA_TEXT)?.let { shared ->
@@ -65,6 +133,7 @@ class MainActivity : Activity() {
         var url = address.text.toString().trim()
         if (url.isEmpty()) return
         if (!url.startsWith("http")) url = "https://$url"
+        hint.visibility = View.GONE
         web.loadUrl(url)
     }
 
@@ -106,7 +175,7 @@ class MainActivity : Activity() {
         """
         web.evaluateJavascript(js) { json ->
             create.isEnabled = true
-            create.text = "Смотреть с озвучкой"
+            create.text = "▶  Смотреть с озвучкой"
             val array = runCatching { JSONArray(json) }.getOrNull()
             if (array == null || array.length() == 0) {
                 return@evaluateJavascript toast("Страницы манги не найдены. Сайт может не поддерживаться.")
@@ -114,7 +183,7 @@ class MainActivity : Activity() {
             val urls = ArrayList((0 until array.length()).map { array.getString(it) })
             startActivity(Intent(this, PlayerActivity::class.java).apply {
                 putStringArrayListExtra("urls", urls)
-                putExtra("language", language.selectedItemPosition)
+                putExtra("language", language)
                 putExtra("referer", web.url)
                 putExtra("agent", web.settings.userAgentString)
                 putExtra("cookies", CookieManager.getInstance().getCookie(web.url))

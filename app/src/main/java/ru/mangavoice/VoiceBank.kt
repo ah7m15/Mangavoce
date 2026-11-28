@@ -63,7 +63,7 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
         tts.setPitch(pitch(slot))
     }
 
-    fun showSettings() {
+    fun showSettings(sound: SoundSettings) {
         val list = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 16, 40, 16)
@@ -71,6 +71,23 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
         list.addView(TextView(activity).apply {
             text = "Доступно русских голосов: ${installed.size}. " +
                 "Подберите для каждой роли голос и высоту."
+        })
+        list.addView(CheckBox(activity).apply {
+            text = "Звуковые эффекты"
+            isChecked = sound.effects
+            setOnCheckedChangeListener { _, checked -> sound.effects = checked }
+        })
+        list.addView(TextView(activity).apply { text = "Громкость музыки" })
+        list.addView(SeekBar(activity).apply {
+            max = 100
+            progress = sound.musicVolume
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
+                    if (user) sound.musicVolume = value
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
         })
         val voiceLabels = mutableListOf<() -> Unit>()
         list.addView(CheckBox(activity).apply {
@@ -115,7 +132,7 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
             })
         }
         AlertDialog.Builder(activity)
-            .setTitle("Голоса")
+            .setTitle("Звук")
             .setView(ScrollView(activity).apply { addView(list) })
             .setPositiveButton("Готово", null)
             .setOnDismissListener { tts.stop() }

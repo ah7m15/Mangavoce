@@ -18,7 +18,12 @@ import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.net.URL
 
-data class Line(val text: String, val box: Rect, val gender: Gender? = null)
+data class Line(
+    val text: String,
+    val box: Rect,
+    val gender: Gender? = null,
+    val effect: Effect? = null // надпись-звук: вместо чтения играет эффект
+)
 
 const val RUSSIAN = 0
 const val ENGLISH = 1
@@ -75,6 +80,9 @@ class TextReader(private val context: Context, private val language: Int) : Auto
         return order(found, page.height).mapNotNull { line ->
             val clean = clean(line.text)
             if (clean.count { it.isLetter() } < 2) return@mapNotNull null
+            SoundWords.detect(clean, language)?.let {
+                return@mapNotNull Line(it.title, line.box, effect = it)
+            }
             val russian = translator?.let { Tasks.await(it.translate(clean)) } ?: clean
             // пол определяем по оригиналу: перевод его часто искажает
             Line(russian, line.box, SpeakerGuess.guess(clean, language))
@@ -92,7 +100,11 @@ class TextReader(private val context: Context, private val language: Int) : Auto
         do {
             val text = iterator.getUTF8Text(level)
             // отсекаем мусор, распознанный из рисунка
-            if (text != null && iterator.confidence(level) > 55) {
+            // крупные звуки распознаются хуже, для них порог ниже
+            val confidence = iterator.confidence(level)
+            if (text != null && (confidence > 55 ||
+                    confidence > 35 && SoundWords.detect(text, RUSSIAN) != null)
+            ) {
                 lines += Line(text, iterator.getBoundingRect(level))
             }
         } while (iterator.next(level))

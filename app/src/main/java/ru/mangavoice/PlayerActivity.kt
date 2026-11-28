@@ -3,6 +3,7 @@ package ru.mangavoice
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.AudioManager
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -31,7 +32,9 @@ class PlayerActivity : Activity() {
     private lateinit var speedButton: Button
     private lateinit var voice: TextToSpeech
     private var bank: VoiceBank? = null
-    private lateinit var voiceButtons: List<Button>
+    private lateinit var sound: SoundSettings
+    private lateinit var effects: EffectPlayer
+    private lateinit var music: BackgroundMusic
     private var producer: Thread? = null
     private var player: Thread? = null
 
@@ -44,7 +47,6 @@ class PlayerActivity : Activity() {
     @Volatile private var paused = false
     @Volatile private var skip = false
     @Volatile private var replay = false
-    @Volatile private var forcedVoice = -1
     @Volatile private var done = CountDownLatch(0)
     @Volatile private var currentId = ""
     private var utterance = 0
@@ -55,6 +57,11 @@ class PlayerActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val prefs = getSharedPreferences("player", MODE_PRIVATE)
         speedIndex = prefs.getInt("speed", 0).coerceIn(speeds.indices)
+
+        sound = SoundSettings(this)
+        effects = EffectPlayer(this)
+        music = BackgroundMusic(this, sound)
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         scene = SceneView(this).also { it.speed = speed }
         subtitle = TextView(this).apply {
@@ -74,11 +81,8 @@ class PlayerActivity : Activity() {
             restartLine()
         }
         val next = button("Пропуск") { skip = true; interruptSpeech() }
-        val settings = button("Голоса") {
-            bank?.let { setPaused(true); it.showSettings() }
-        }
-        voiceButtons = listOf("М1", "М2", "Ж1", "Ж2").mapIndexed { slot, name ->
-            button(name) { forcedVoice = slot; restartLine() }
+        val settings = button("Звук") {
+            bank?.let { setPaused(true); it.showSettings(sound) }
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -89,9 +93,13 @@ class PlayerActivity : Activity() {
                 val edge = Ui.dp(this@PlayerActivity, 8)
                 setMargins(edge, edge, edge, edge / 2)
             })
-            highlight(-1)
-            addView(row(voiceButtons))
             addView(row(listOf(pauseButton, speedButton, next, settings)))
+            if (BackgroundMusic.list(context).isNotEmpty()) addView(TextView(context).apply {
+                text = "Music by Karl Casey @ White Bat Audio"
+                textSize = 11f
+                setTextColor(Ui.MUTED)
+                gravity = Gravity.CENTER
+            })
         })
 
         voice = TextToSpeech(this) { status ->
@@ -115,6 +123,7 @@ class PlayerActivity : Activity() {
                 override fun onStop(id: String, interrupted: Boolean) = finished(id)
             })
             bank = VoiceBank(this, voice)
+            if (!paused) music.play()
             producer = thread { prepare(queue) }
             player = thread { play() }
         }
@@ -133,14 +142,6 @@ class PlayerActivity : Activity() {
             addView(it, LinearLayout.LayoutParams(0, Ui.dp(context, 48), 1f).apply {
                 setMargins(edge, edge, edge, edge)
             })
-        }
-    }
-
-    /** Синие кнопки — мужские голоса, розовые — женские; звучащий выделен рамкой. */
-    private fun highlight(active: Int) {
-        voiceButtons.forEachIndexed { slot, button ->
-            Ui.style(button, if (slot < 2) Ui.BLUE else Ui.PINK)
-            button.alpha = if (active < 0 || slot == active) 1f else 0.45f
         }
     }
 
@@ -206,6 +207,7 @@ class PlayerActivity : Activity() {
                 when (val item = queue.take()) {
                     is Item.End -> {
                         show(item.text)
+                        ui { music.pause() }
                         return
                     }
                     is Item.Message -> {
@@ -243,7 +245,7 @@ class PlayerActivity : Activity() {
 
     /** Озвучивает реплику; после паузы или смены настроек повторяет её. */
     private fun speak(line: Line, number: Int) {
-        forcedVoice = -1
+        if (line.effect != null) return playEffect(line, line.effect)
         do {
             while (paused) Thread.sleep(100)
             if (skip) return
@@ -256,21 +258,34 @@ class PlayerActivity : Activity() {
                 if (paused || skip || voices == null) {
                     latch.countDown()
                 } else {
-                    val slot = if (forcedVoice >= 0) forcedVoice else voices.choose(line.gender, number)
+                    val slot = voices.choose(line.gender, number)
                     scene.focus(line.box)
-                    subtitle.text = "[${voices.names[slot]}] ${line.text}"
-                    highlight(slot)
+                    subtitle.text = line.text
+                    music.setSpeaking(true)
                     voices.apply(slot)
                     currentId = "line${++utterance}"
                     if (!say(line.text, voices.pitch(slot))) latch.countDown()
                 }
             }
             latch.await(60, TimeUnit.SECONDS)
+            ui { music.setSpeaking(false) }
             // нет связи с онлайн-голосом — повторяем локальным
             if (failed && bank?.fallBack() == true) replay = true
-            // короткое окно, чтобы успеть исправить голос
+            // небольшая пауза между репликами
             if (!replay) rest(500)
         } while (paused || replay)
+    }
+
+    private fun playEffect(line: Line, effect: Effect) {
+        while (paused) Thread.sleep(100)
+        if (skip) return
+        ui {
+            scene.focus(line.box)
+            subtitle.text = "* ${line.text} *"
+            if (sound.effects && !paused) effects.play(effect)
+        }
+        // эффект звучит с обычной скоростью, поэтому ждём не меньше его начала
+        Thread.sleep(maxOf((1400 / speed).toLong(), 600L))
     }
 
     /** Читает реплику по предложениям, с паузами и интонацией. */
@@ -299,7 +314,14 @@ class PlayerActivity : Activity() {
     private fun setPaused(value: Boolean) {
         paused = value
         pauseButton.text = if (value) "Играть" else "Пауза"
-        if (value) interruptSpeech()
+        if (value) {
+            interruptSpeech()
+            effects.stop()
+            music.pause()
+        } else if (bank != null) {
+            music.refresh()
+            music.play()
+        }
     }
 
     private fun ui(action: () -> Unit) = runOnUiThread { if (!isDestroyed) action() }
@@ -315,6 +337,8 @@ class PlayerActivity : Activity() {
         producer?.interrupt()
         player?.interrupt()
         voice.shutdown()
+        effects.release()
+        music.release()
         super.onDestroy()
     }
 }

@@ -28,6 +28,10 @@ class MainActivity : Activity() {
     private lateinit var hint: View
     private lateinit var create: Button
     private val handler = Handler(Looper.getMainLooper())
+    private var startPending = false // начать, как только откроется страница
+    private val autoStart = Runnable {
+        if (startPending) { startPending = false; collect() }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(state: Bundle?) {
@@ -44,11 +48,6 @@ class MainActivity : Activity() {
             setPadding(gap * 2, gap, gap * 2, gap)
             imeOptions = EditorInfo.IME_ACTION_GO
             setOnEditorActionListener { _, _, _ -> openPage(); true }
-        }
-        val open = Button(this).apply {
-            text = "Открыть"
-            Ui.style(this, Ui.ACCENT)
-            setOnClickListener { openPage() }
         }
         val title = TextView(this).apply {
             text = SpannableString("MangaVoice").apply {
@@ -75,21 +74,28 @@ class MainActivity : Activity() {
         select(prefs.getInt("language", RUSSIAN).coerceIn(chips.indices))
 
         create = Button(this).apply {
-            text = "▶  Смотреть с озвучкой"
+            text = START
             textSize = 17f
             Ui.style(this, Ui.ACCENT, Ui.ORANGE)
-            setOnClickListener { collect() }
+            setOnClickListener { start() }
         }
         web = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView, url: String) { address.setText(url) }
+                override fun onPageFinished(view: WebView, url: String) {
+                    address.setText(url)
+                    if (startPending) {
+                        // ждём, пока закончатся переадресации и загрузятся картинки
+                        handler.removeCallbacks(autoStart)
+                        handler.postDelayed(autoStart, 2000)
+                    }
+                }
             }
         }
         // Подсказка, пока страница не открыта
         hint = TextView(this).apply {
-            text = "1. Вставьте ссылку на главу\n\n2. Выберите язык манги\n\n3. Нажмите «Смотреть с озвучкой»"
+            text = "1. Вставьте ссылку на главу\n\n2. Выберите язык манги\n\n3. Нажмите «Начать»"
             textSize = 17f
             setTextColor(Ui.MUTED)
             gravity = Gravity.CENTER
@@ -103,7 +109,6 @@ class MainActivity : Activity() {
             addView(LinearLayout(context).apply {
                 setPadding(0, gap, 0, gap)
                 addView(address, LinearLayout.LayoutParams(0, -1, 1f))
-                addView(open, LinearLayout.LayoutParams(-2, Ui.dp(context, 48)).apply { leftMargin = gap })
             })
             addView(FrameLayout(context).apply {
                 addView(web)
@@ -126,6 +131,22 @@ class MainActivity : Activity() {
         // Ссылка, переданная через «Поделиться»
         intent.getStringExtra(Intent.EXTRA_TEXT)?.let { shared ->
             Regex("https?://\\S+").find(shared)?.let { address.setText(it.value); openPage() }
+        }
+    }
+
+    /** Единая кнопка: открывает ссылку, если нужно, и запускает воспроизведение. */
+    private fun start() {
+        handler.removeCallbacks(autoStart)
+        val typed = address.text.toString().trim()
+        if (web.url != null && (typed.isEmpty() || typed == web.url)) {
+            startPending = false
+            collect()
+        } else if (typed.isEmpty()) {
+            toast("Вставьте ссылку на главу")
+        } else {
+            startPending = true
+            create.text = "Открываю страницу…"
+            openPage()
         }
     }
 
@@ -175,10 +196,12 @@ class MainActivity : Activity() {
         """
         web.evaluateJavascript(js) { json ->
             create.isEnabled = true
-            create.text = "▶  Смотреть с озвучкой"
+            create.text = START
             val array = runCatching { JSONArray(json) }.getOrNull()
             if (array == null || array.length() == 0) {
-                return@evaluateJavascript toast("Страницы манги не найдены. Сайт может не поддерживаться.")
+                return@evaluateJavascript toast(
+                    "Страницы не найдены. Дождитесь загрузки или пройдите проверку на сайте и нажмите «Начать» снова."
+                )
             }
             val urls = ArrayList((0 until array.length()).map { array.getString(it) })
             startActivity(Intent(this, PlayerActivity::class.java).apply {
@@ -203,5 +226,9 @@ class MainActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         web.destroy()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val START = "▶  Начать"
     }
 }

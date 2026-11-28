@@ -25,4 +25,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk MangaVoice.apk
-          gh release create "v0.5-${{ github.run_number }}" MangaVoice.apk --target "$GITHUB_SHA" --title "MangaVoice 0.5 (сборка ${{ github.run_number }})" --notes "Тестовая сборка. Скачайте MangaVoice.apk и установите на телефон."
+          gh release create "v0.6-${{ github.run_number }}" MangaVoice.apk --target "$GITHUB_SHA" --title "MangaVoice 0.6 (сборка ${{ github.run_number }})" --notes "Тестовая сборка. Скачайте MangaVoice.apk и установите на телефон."

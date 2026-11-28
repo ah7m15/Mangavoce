@@ -48,6 +48,7 @@ class PlayerActivity : Activity() {
     @Volatile private var done = CountDownLatch(0)
     @Volatile private var currentId = ""
     private var utterance = 0
+    @Volatile private var failed = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -105,7 +106,12 @@ class PlayerActivity : Activity() {
                 override fun onStart(id: String) {}
                 override fun onDone(id: String) = finished(id)
                 @Deprecated("Deprecated in Java")
-                override fun onError(id: String) = finished(id)
+                override fun onError(id: String) {
+                    if (id.startsWith("$currentId:") || id == currentId) {
+                        failed = true
+                        done.countDown()
+                    }
+                }
                 override fun onStop(id: String, interrupted: Boolean) = finished(id)
             })
             bank = VoiceBank(this, voice)
@@ -242,6 +248,7 @@ class PlayerActivity : Activity() {
             while (paused) Thread.sleep(100)
             if (skip) return
             replay = false
+            failed = false
             done = CountDownLatch(1)
             val latch = done
             ui {
@@ -254,16 +261,39 @@ class PlayerActivity : Activity() {
                     subtitle.text = "[${voices.names[slot]}] ${line.text}"
                     highlight(slot)
                     voices.apply(slot)
-                    voice.setSpeechRate(speed)
                     currentId = "line${++utterance}"
-                    val result = voice.speak(line.text, TextToSpeech.QUEUE_FLUSH, null, currentId)
-                    if (result != TextToSpeech.SUCCESS) latch.countDown()
+                    if (!say(line.text, voices.pitch(slot))) latch.countDown()
                 }
             }
             latch.await(60, TimeUnit.SECONDS)
+            // нет связи с онлайн-голосом — повторяем локальным
+            if (failed && bank?.fallBack() == true) replay = true
             // короткое окно, чтобы успеть исправить голос
             if (!replay) rest(500)
         } while (paused || replay)
+    }
+
+    /** Читает реплику по предложениям, с паузами и интонацией. */
+    private fun say(text: String, basePitch: Float): Boolean {
+        val phrases = SpeechText.phrases(text)
+        if (phrases.isEmpty()) return false
+        for ((index, phrase) in phrases.withIndex()) {
+            // завершение реплики отмечает только последний фрагмент
+            val id = if (index == phrases.lastIndex) currentId else "$currentId:$index"
+            voice.setPitch(basePitch * phrase.pitch)
+            voice.setSpeechRate(speed * phrase.rate)
+            val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            if (voice.speak(phrase.text, mode, null, id) != TextToSpeech.SUCCESS) {
+                failed = true
+                return false
+            }
+            if (index != phrases.lastIndex) {
+                voice.playSilentUtterance(
+                    (phrase.pause / speed).toLong(), TextToSpeech.QUEUE_ADD, "$currentId:pause"
+                )
+            }
+        }
+        return true
     }
 
     private fun setPaused(value: Boolean) {

@@ -10,16 +10,39 @@ import android.widget.*
 class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
     val names = listOf("М1", "М2", "Ж1", "Ж2")
     private val titles = listOf("Мужской 1", "Мужской 2", "Женский 1", "Женский 2")
-    private val defaultPitch = floatArrayOf(0.85f, 0.65f, 1.15f, 1.4f)
+    private val defaultPitch = floatArrayOf(0.95f, 0.82f, 1.05f, 1.18f)
     private val prefs = activity.getSharedPreferences("voices", Activity.MODE_PRIVATE)
 
-    // Русские голоса, работающие без интернета
-    private val system: List<Voice> = runCatching {
+    private val installed: List<Voice> = runCatching {
         tts.voices.orEmpty().filter {
-            it.locale.language == "ru" && !it.isNetworkConnectionRequired &&
+            it.locale.language == "ru" &&
                 TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features
         }.sortedBy { it.name }
     }.getOrDefault(emptyList())
+
+    // Онлайн-голос не сработал: до закрытия плеера используем только локальные
+    private var networkFailed = false
+
+    private var online: Boolean
+        get() = prefs.getBoolean("online", true)
+        set(value) = prefs.edit().putBoolean("online", value).apply()
+
+    private val usingOnline
+        get() = online && !networkFailed && installed.any { it.isNetworkConnectionRequired }
+
+    /** Онлайн-голоса звучат живее; без них берём те, что есть на телефоне. */
+    private val system: List<Voice>
+        get() {
+            val wanted = usingOnline
+            return installed.filter { it.isNetworkConnectionRequired == wanted }
+        }
+
+    /** Возвращает true, если стоит повторить реплику локальным голосом. */
+    fun fallBack(): Boolean {
+        if (!usingOnline) return false
+        networkFailed = true
+        return true
+    }
 
     /** Выбирает голос: по полу, а без признаков — чередует мужской и женский. */
     fun choose(gender: Gender?, number: Int): Int = when (gender) {
@@ -28,10 +51,12 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
         null -> if (number % 2 == 0) 0 else 2
     }
 
-    private fun voiceIndex(slot: Int): Int =
-        if (system.isEmpty()) 0 else prefs.getInt("voice$slot", slot) % system.size
+    private fun voiceKey(slot: Int) = if (usingOnline) "online$slot" else "voice$slot"
 
-    private fun pitch(slot: Int) = prefs.getFloat("pitch$slot", defaultPitch[slot])
+    private fun voiceIndex(slot: Int): Int =
+        if (system.isEmpty()) 0 else prefs.getInt(voiceKey(slot), slot) % system.size
+
+    fun pitch(slot: Int) = prefs.getFloat("pitch$slot", defaultPitch[slot])
 
     fun apply(slot: Int) {
         system.getOrNull(voiceIndex(slot))?.let { tts.voice = it }
@@ -44,8 +69,18 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
             setPadding(40, 16, 40, 16)
         }
         list.addView(TextView(activity).apply {
-            text = "Русских голосов на телефоне: ${system.size}. " +
+            text = "Доступно русских голосов: ${installed.size}. " +
                 "Подберите для каждой роли голос и высоту."
+        })
+        val voiceLabels = mutableListOf<() -> Unit>()
+        list.addView(CheckBox(activity).apply {
+            text = "Живые онлайн-голоса (нужен интернет)"
+            isChecked = online
+            setOnCheckedChangeListener { _, checked ->
+                online = checked
+                networkFailed = false
+                voiceLabels.forEach { it() }
+            }
         })
         for (slot in names.indices) {
             list.addView(TextView(activity).apply {
@@ -57,9 +92,10 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
                 fun label() = if (system.isEmpty()) "Системный голос"
                 else "Голос ${voiceIndex(slot) + 1} из ${system.size}"
                 text = label()
+                voiceLabels.add { text = label() }
                 setOnClickListener {
                     if (system.isNotEmpty()) {
-                        prefs.edit().putInt("voice$slot", (voiceIndex(slot) + 1) % system.size).apply()
+                        prefs.edit().putInt(voiceKey(slot), (voiceIndex(slot) + 1) % system.size).apply()
                         text = label()
                         test(slot)
                     }

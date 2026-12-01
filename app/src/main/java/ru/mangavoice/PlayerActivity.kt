@@ -5,21 +5,17 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioManager
 import android.os.Bundle
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.*
-import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.BlockingQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** То, что подготовительный поток передаёт проигрывателю. */
 private sealed class Item {
-    class Page(val bitmap: Bitmap, val lines: List<Line>, val label: String) : Item()
+    class Page(val id: Int, val bitmap: Bitmap, val empty: Boolean, val label: String) : Item()
+    class Speech(val page: Int, val line: Line, val slot: Int, val sid: Int, val samples: FloatArray) : Item()
     class Message(val text: String) : Item()
     class End(val text: String) : Item()
 }
@@ -30,8 +26,11 @@ class PlayerActivity : Activity() {
     private lateinit var subtitle: TextView
     private lateinit var pauseButton: Button
     private lateinit var speedButton: Button
-    private lateinit var voice: TextToSpeech
-    private var bank: VoiceBank? = null
+    @Volatile private var voice: NeuralVoice? = null
+    @Volatile private var bank: VoiceBank? = null
+    @Volatile private var closed = false
+    @Volatile private var skippedPage = 0
+    @Volatile private var currentPage = 0
     private lateinit var sound: SoundSettings
     private lateinit var effects: EffectPlayer
     private lateinit var music: BackgroundMusic
@@ -39,18 +38,13 @@ class PlayerActivity : Activity() {
     private var player: Thread? = null
 
     // Следующие части готовятся заранее, чтобы не ждать на высокой скорости
-    private val queue = ArrayBlockingQueue<Item>(2)
+    private val queue = ArrayBlockingQueue<Item>(4)
     private val speeds = floatArrayOf(1f, 1.5f, 2f, 3f, 4f, 5f)
     @Volatile private var speedIndex = 0
     private val speed get() = speeds[speedIndex]
 
     @Volatile private var paused = false
     @Volatile private var skip = false
-    @Volatile private var replay = false
-    @Volatile private var done = CountDownLatch(0)
-    @Volatile private var currentId = ""
-    private var utterance = 0
-    @Volatile private var failed = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -70,7 +64,7 @@ class PlayerActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(32, 24, 32, 24)
             background = Ui.shape(this, Ui.SURFACE)
-            text = "Подготовка… При первом запуске скачиваются языковые модели."
+            text = "Загружаю голоса… При первом запуске это дольше обычного."
         }
         pauseButton = button("Пауза") { setPaused(!paused) }
         speedButton = button(speedLabel()) {
@@ -78,11 +72,12 @@ class PlayerActivity : Activity() {
             prefs.edit().putInt("speed", speedIndex).apply()
             speedButton.text = speedLabel()
             scene.speed = speed
-            restartLine()
         }
-        val next = button("Пропуск") { skip = true; interruptSpeech() }
+        val next = button("Пропуск") { skip = true; skippedPage = currentPage }
         val settings = button("Звук") {
-            bank?.let { setPaused(true); it.showSettings(sound) }
+            val voices = bank
+            if (voices == null) toast("Голоса ещё загружаются")
+            else { setPaused(true); voices.showSettings(sound) }
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -102,32 +97,11 @@ class PlayerActivity : Activity() {
             })
         })
 
-        voice = TextToSpeech(this) { status ->
-            if (isDestroyed) return@TextToSpeech
-            val ready = status == TextToSpeech.SUCCESS &&
-                voice.setLanguage(Locale("ru", "RU")) >= TextToSpeech.LANG_AVAILABLE
-            if (!ready) {
-                subtitle.text = "Установите русский голос: Настройки → Синтез речи"
-                return@TextToSpeech
-            }
-            voice.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String) {}
-                override fun onDone(id: String) = finished(id)
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String) {
-                    if (id.startsWith("$currentId:") || id == currentId) {
-                        failed = true
-                        done.countDown()
-                    }
-                }
-                override fun onStop(id: String, interrupted: Boolean) = finished(id)
-            })
-            bank = VoiceBank(this, voice)
-            if (!paused) music.play()
-            producer = thread { prepare(queue) }
-            player = thread { play() }
-        }
+        producer = thread { prepare(queue) }
+        player = thread { play() }
     }
+
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
@@ -147,22 +121,7 @@ class PlayerActivity : Activity() {
 
     private fun speedLabel() = "x" + speed.toString().removeSuffix(".0")
 
-    private fun finished(id: String) {
-        if (id == currentId) done.countDown()
-    }
-
-    private fun interruptSpeech() {
-        voice.stop()
-        done.countDown()
-    }
-
-    /** Повторяет текущую реплику с новыми настройками. */
-    private fun restartLine() {
-        replay = true
-        interruptSpeech()
-    }
-
-    /** Фоновый поток: скачивает, распознаёт и переводит. */
+    /** Фоновый поток: загружает голоса, скачивает, распознаёт, переводит и озвучивает. */
     private fun prepare(out: BlockingQueue<Item>) {
         val urls = intent.getStringArrayListExtra("urls") ?: return
         val loader = PageLoader(
@@ -171,6 +130,16 @@ class PlayerActivity : Activity() {
             intent.getStringExtra("cookies")
         )
         try {
+            val neural = NeuralVoice(assets)
+            synchronized(queue) {
+                if (closed) return neural.release()
+                voice = neural
+            }
+            val voices = VoiceBank(this, neural)
+            bank = voices
+            ui { if (!paused) music.play() }
+            show("Распознаю текст… При первом запуске скачиваются языковые модели.")
+            var number = 0
             TextReader(applicationContext, intent.getIntExtra("language", RUSSIAN)).use { reader ->
                 reader.prepare()
                 var ready = 0
@@ -178,8 +147,18 @@ class PlayerActivity : Activity() {
                     val label = "Страница ${index + 1} из ${urls.size}"
                     try {
                         for (bitmap in loader.slices(loader.download(url))) {
-                            out.put(Item.Page(bitmap, reader.read(bitmap), label))
-                            ready++
+                            val lines = reader.read(bitmap)
+                            val page = ++ready
+                            out.put(Item.Page(page, bitmap, lines.isEmpty(), label))
+                            // реплики озвучиваются по одной, пока играют предыдущие
+                            for (line in lines) {
+                                if (page <= skippedPage) break
+                                val slot = voices.choose(line.gender, number++)
+                                val sid = voices.sid(slot)
+                                val samples = if (line.effect != null) FloatArray(0)
+                                else neural.synthesize(line.text, sid)
+                                out.put(Item.Speech(page, line, slot, sid, samples))
+                            }
                         }
                     } catch (e: InterruptedException) {
                         throw e
@@ -191,9 +170,10 @@ class PlayerActivity : Activity() {
             }
         } catch (e: InterruptedException) {
             // экран закрыт
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // в том числе нехватка памяти или неподдерживаемый процессор
             try {
-                out.put(Item.End("Ошибка: ${e.message}. Проверьте интернет."))
+                out.put(Item.End("Ошибка: ${e.message}"))
             } catch (closed: InterruptedException) {
                 // экран закрыт
             }
@@ -201,7 +181,6 @@ class PlayerActivity : Activity() {
     }
 
     private fun play() {
-        var number = 0
         try {
             while (true) {
                 when (val item = queue.take()) {
@@ -212,20 +191,23 @@ class PlayerActivity : Activity() {
                     }
                     is Item.Message -> {
                         show(item.text)
+                        skip = false
                         rest(1500)
                     }
                     is Item.Page -> {
+                        while (paused) Thread.sleep(100)
+                        currentPage = item.id
                         skip = false
                         ui { scene.showPage(item.bitmap); subtitle.text = item.label }
                         rest(800)
-                        if (item.lines.isEmpty()) {
+                        if (item.empty) {
                             ui { scene.drift() }
                             rest(2500)
                         }
-                        for (line in item.lines) {
-                            if (skip) break
-                            speak(line, number++)
-                        }
+                    }
+                    is Item.Speech -> if (item.page > skippedPage) {
+                        if (item.line.effect != null) playEffect(item.line, item.line.effect)
+                        else speak(item)
                     }
                 }
             }
@@ -243,37 +225,30 @@ class PlayerActivity : Activity() {
         }
     }
 
-    /** Озвучивает реплику; после паузы или смены настроек повторяет её. */
-    private fun speak(line: Line, number: Int) {
-        if (line.effect != null) return playEffect(line, line.effect)
+    /** Озвучивает реплику; после паузы повторяет её сначала. */
+    private fun speak(item: Item.Speech) {
+        val neural = voice ?: return
+        val voices = bank ?: return
+        var sid = item.sid
+        var samples = item.samples
         do {
             while (paused) Thread.sleep(100)
             if (skip) return
-            replay = false
-            failed = false
-            done = CountDownLatch(1)
-            val latch = done
-            ui {
-                val voices = bank
-                if (paused || skip || voices == null) {
-                    latch.countDown()
-                } else {
-                    val slot = voices.choose(line.gender, number)
-                    scene.focus(line.box)
-                    subtitle.text = line.text
-                    music.setSpeaking(true)
-                    voices.apply(slot)
-                    currentId = "line${++utterance}"
-                    if (!say(line.text, voices.pitch(slot))) latch.countDown()
-                }
+            // голос могли сменить в настройках, пока реплика ждала очереди
+            if (voices.sid(item.slot) != sid) {
+                sid = voices.sid(item.slot)
+                samples = neural.synthesize(item.line.text, sid)
             }
-            latch.await(60, TimeUnit.SECONDS)
+            ui {
+                scene.focus(item.line.box)
+                subtitle.text = item.line.text
+                music.setSpeaking(true)
+            }
+            neural.play(samples, { speed }, { paused || skip || closed })
             ui { music.setSpeaking(false) }
-            // нет связи с онлайн-голосом — повторяем локальным
-            if (failed && bank?.fallBack() == true) replay = true
             // небольшая пауза между репликами
-            if (!replay) rest(500)
-        } while (paused || replay)
+            rest(500)
+        } while (paused)
     }
 
     private fun playEffect(line: Line, effect: Effect) {
@@ -288,34 +263,10 @@ class PlayerActivity : Activity() {
         Thread.sleep(maxOf((1400 / speed).toLong(), 600L))
     }
 
-    /** Читает реплику по предложениям, с паузами и интонацией. */
-    private fun say(text: String, basePitch: Float): Boolean {
-        val phrases = SpeechText.phrases(text)
-        if (phrases.isEmpty()) return false
-        for ((index, phrase) in phrases.withIndex()) {
-            // завершение реплики отмечает только последний фрагмент
-            val id = if (index == phrases.lastIndex) currentId else "$currentId:$index"
-            voice.setPitch(basePitch * phrase.pitch)
-            voice.setSpeechRate(speed * phrase.rate)
-            val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            if (voice.speak(phrase.text, mode, null, id) != TextToSpeech.SUCCESS) {
-                failed = true
-                return false
-            }
-            if (index != phrases.lastIndex) {
-                voice.playSilentUtterance(
-                    (phrase.pause / speed).toLong(), TextToSpeech.QUEUE_ADD, "$currentId:pause"
-                )
-            }
-        }
-        return true
-    }
-
     private fun setPaused(value: Boolean) {
         paused = value
         pauseButton.text = if (value) "Играть" else "Пауза"
         if (value) {
-            interruptSpeech()
             effects.stop()
             music.pause()
         } else if (bank != null) {
@@ -334,9 +285,11 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        val neural = synchronized(queue) { closed = true; voice }
         producer?.interrupt()
         player?.interrupt()
-        voice.shutdown()
+        // освобождение ждёт окончания синтеза, поэтому не в главном потоке
+        thread { neural?.release() }
         effects.release()
         music.release()
         super.onDestroy()

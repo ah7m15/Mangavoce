@@ -50,6 +50,8 @@ class TextReader(private val context: Context, private val language: Int) : Auto
             }
             tess = TessBaseAPI().also {
                 check(it.init(context.filesDir.absolutePath, "rus")) { "Ошибка запуска Tesseract" }
+                // облачка разбросаны по странице: режим по умолчанию находит вдвое меньше слов
+                it.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)
             }
             return
         }
@@ -93,9 +95,9 @@ class TextReader(private val context: Context, private val language: Int) : Auto
         val api = tess!!
         api.setImage(page)
         api.getUTF8Text() // запускает распознавание
-        val lines = mutableListOf<Line>()
-        val level = TessBaseAPI.PageIteratorLevel.RIL_PARA
-        val iterator = api.resultIterator ?: return lines
+        val found = mutableListOf<TextBox>()
+        val level = TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE
+        val iterator = api.resultIterator ?: return emptyList()
         iterator.begin()
         do {
             val text = iterator.getUTF8Text(level)
@@ -105,11 +107,12 @@ class TextReader(private val context: Context, private val language: Int) : Auto
             if (text != null && (confidence > 55 ||
                     confidence > 35 && SoundWords.detect(text, RUSSIAN) != null)
             ) {
-                lines += Line(text, iterator.getBoundingRect(level))
+                val box = iterator.getBoundingRect(level)
+                found += TextBox(text, box.left, box.top, box.right, box.bottom)
             }
         } while (iterator.next(level))
         iterator.delete()
-        return lines
+        return TextBlocks.merge(found).map { Line(it.text, Rect(it.left, it.top, it.right, it.bottom)) }
     }
 
     private fun clean(raw: String): String {

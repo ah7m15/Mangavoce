@@ -1,8 +1,5 @@
 package ru.mangavoice
 
-/** Фрагмент для синтезатора: текст, поправки интонации и пауза после него. */
-data class Phrase(val text: String, val pitch: Float, val rate: Float, val pause: Long)
-
 /** Превращает распознанный текст в то, что синтезатор прочитает по-человечески. */
 object SpeechText {
     private val noise = Regex("[^\\p{L}\\p{Nd} .,!?:;%\\-]")
@@ -37,17 +34,4 @@ object SpeechText {
             .replace(Regex(" ([.,!?:;])"), "$1")
             .trim(' ', '—', ',', ';', ':')
     }
-
-    /** Делит реплику на предложения и подбирает интонацию по знакам. */
-    fun phrases(raw: String): List<Phrase> =
-        clean(raw).split(Regex("(?<=[.!?]) +"))
-            .filter { part -> part.any { it.isLetterOrDigit() } }
-            .map { part ->
-                when {
-                    part.endsWith("...") -> Phrase(part, 0.97f, 0.9f, 450)
-                    part.endsWith("!") -> Phrase(part, 1.06f, 1.08f, 220)
-                    part.endsWith("?") -> Phrase(part, 1.04f, 0.98f, 300)
-                    else -> Phrase(part, 1f, 0.97f, 250)
-                }
-            }
 }

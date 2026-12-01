@@ -2,76 +2,33 @@ package ru.mangavoice
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.speech.tts.TextToSpeech
-import android.speech.tts.Voice
 import android.widget.*
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
-/** Четыре голоса: 0 и 1 — мужские, 2 и 3 — женские. Настройки сохраняются. */
-class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
-    val names = listOf("М1", "М2", "Ж1", "Ж2")
+/** Четыре роли: 0 и 1 — мужские, 2 и 3 — женские. Выбор голосов сохраняется. */
+class VoiceBank(private val activity: Activity, private val voice: NeuralVoice) {
     private val titles = listOf("Мужской 1", "Мужской 2", "Женский 1", "Женский 2")
-    private val defaultPitch = floatArrayOf(0.95f, 0.82f, 1.05f, 1.18f)
-    private val prefs = activity.getSharedPreferences("voices", Activity.MODE_PRIVATE)
+    private val prefs = activity.getSharedPreferences("neural", Activity.MODE_PRIVATE)
+    private val testNumber = AtomicInteger()
 
-    private val installed: List<Voice> = runCatching {
-        tts.voices.orEmpty().filter {
-            it.locale.language == "ru" &&
-                TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features
-        }.sortedBy { it.name }
-    }.getOrDefault(emptyList())
-
-    // Онлайн-голос не сработал: до закрытия плеера используем только локальные
-    private var networkFailed = false
-
-    private var online: Boolean
-        get() = prefs.getBoolean("online", true)
-        set(value) = prefs.edit().putBoolean("online", value).apply()
-
-    private val usingOnline
-        get() = online && !networkFailed && installed.any { it.isNetworkConnectionRequired }
-
-    /** Онлайн-голоса звучат живее; без них берём те, что есть на телефоне. */
-    private val system: List<Voice>
-        get() {
-            val wanted = usingOnline
-            return installed.filter { it.isNetworkConnectionRequired == wanted }
-        }
-
-    /** Возвращает true, если стоит повторить реплику локальным голосом. */
-    fun fallBack(): Boolean {
-        if (!usingOnline) return false
-        networkFailed = true
-        return true
-    }
-
-    /** Выбирает голос: по полу, а без признаков — чередует мужской и женский. */
+    /** Выбирает роль: по полу, а без признаков — чередует мужскую и женскую. */
     fun choose(gender: Gender?, number: Int): Int = when (gender) {
         Gender.MALE -> number % 2
         Gender.FEMALE -> 2 + number % 2
         null -> if (number % 2 == 0) 0 else 2
     }
 
-    private fun voiceKey(slot: Int) = if (usingOnline) "online$slot" else "voice$slot"
+    // в модели женские голоса идут первыми (0–4), мужские — следом (5–9)
+    private fun variant(slot: Int) = prefs.getInt("variant$slot", slot % 2)
 
-    private fun voiceIndex(slot: Int): Int =
-        if (system.isEmpty()) 0 else prefs.getInt(voiceKey(slot), slot) % system.size
-
-    fun pitch(slot: Int) = prefs.getFloat("pitch$slot", defaultPitch[slot])
-
-    fun apply(slot: Int) {
-        system.getOrNull(voiceIndex(slot))?.let { tts.voice = it }
-        tts.setPitch(pitch(slot))
-    }
+    fun sid(slot: Int) = variant(slot) + if (slot < 2) 5 else 0
 
     fun showSettings(sound: SoundSettings) {
         val list = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 16, 40, 16)
         }
-        list.addView(TextView(activity).apply {
-            text = "Доступно русских голосов: ${installed.size}. " +
-                "Подберите для каждой роли голос и высоту."
-        })
         list.addView(CheckBox(activity).apply {
             text = "Звуковые эффекты"
             isChecked = sound.effects
@@ -89,59 +46,36 @@ class VoiceBank(private val activity: Activity, private val tts: TextToSpeech) {
                 override fun onStopTrackingTouch(bar: SeekBar) {}
             })
         })
-        val voiceLabels = mutableListOf<() -> Unit>()
-        list.addView(CheckBox(activity).apply {
-            text = "Живые онлайн-голоса (нужен интернет)"
-            isChecked = online
-            setOnCheckedChangeListener { _, checked ->
-                online = checked
-                networkFailed = false
-                voiceLabels.forEach { it() }
-            }
+        list.addView(TextView(activity).apply {
+            text = "Голоса (нажмите, чтобы сменить и прослушать)"
+            setPadding(0, 24, 0, 8)
         })
-        for (slot in names.indices) {
-            list.addView(TextView(activity).apply {
-                text = titles[slot]
-                textSize = 18f
-                setPadding(0, 24, 0, 0)
-            })
+        for (slot in titles.indices) {
             list.addView(Button(activity).apply {
-                fun label() = if (system.isEmpty()) "Системный голос"
-                else "Голос ${voiceIndex(slot) + 1} из ${system.size}"
+                fun label() = "${titles[slot]}: вариант ${variant(slot) + 1} из 5"
                 text = label()
-                voiceLabels.add { text = label() }
+                isAllCaps = false
                 setOnClickListener {
-                    if (system.isNotEmpty()) {
-                        prefs.edit().putInt(voiceKey(slot), (voiceIndex(slot) + 1) % system.size).apply()
-                        text = label()
-                        test(slot)
-                    }
+                    prefs.edit().putInt("variant$slot", (variant(slot) + 1) % 5).apply()
+                    text = label()
+                    test(slot)
                 }
-            })
-            // высота от 0.5 до 1.8
-            list.addView(SeekBar(activity).apply {
-                max = 130
-                progress = ((pitch(slot) - 0.5f) * 100).toInt()
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(bar: SeekBar, value: Int, user: Boolean) {
-                        if (user) prefs.edit().putFloat("pitch$slot", 0.5f + value / 100f).apply()
-                    }
-                    override fun onStartTrackingTouch(bar: SeekBar) {}
-                    override fun onStopTrackingTouch(bar: SeekBar) = test(slot)
-                })
             })
         }
         AlertDialog.Builder(activity)
             .setTitle("Звук")
             .setView(ScrollView(activity).apply { addView(list) })
             .setPositiveButton("Готово", null)
-            .setOnDismissListener { tts.stop() }
+            .setOnDismissListener { testNumber.incrementAndGet() }
             .show()
     }
 
     private fun test(slot: Int) {
-        apply(slot)
-        tts.setSpeechRate(1f)
-        tts.speak("Привет! Это ${titles[slot].lowercase()} голос.", TextToSpeech.QUEUE_FLUSH, null, "test")
+        val number = testNumber.incrementAndGet()
+        val sid = sid(slot)
+        thread {
+            val samples = voice.synthesize("Привет! Теперь я буду озвучивать твою мангу.", sid)
+            voice.play(samples, { 1f }, { testNumber.get() != number })
+        }
     }
 }

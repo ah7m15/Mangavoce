@@ -14,6 +14,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
+      - name: Download neural voice
+        run: bash tools/fetch_voice.sh
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
@@ -25,4 +27,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk MangaVoice.apk
-          gh release create "v0.6-${{ github.run_number }}" MangaVoice.apk --target "$GITHUB_SHA" --title "MangaVoice 0.6 (сборка ${{ github.run_number }})" --notes "Тестовая сборка. Скачайте MangaVoice.apk и установите на телефон."
+          gh release create "v0.7-${{ github.run_number }}" MangaVoice.apk --target "$GITHUB_SHA" --title "MangaVoice 0.7 (сборка ${{ github.run_number }})" --notes "Тестовая сборка. Скачайте MangaVoice.apk и установите на телефон."
